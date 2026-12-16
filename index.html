@@ -684,7 +684,7 @@
       { id: 'crown', emoji: '👑', name: 'تاج البطل', cost: 100 }
     ];
 
-    const STORAGE_KEY = 'kg1_arabic_adventure_v5';
+    const STORAGE_KEY = 'kg1_arabic_adventure_v6';
     const defaultState = {
       childName: 'مينا',
       stars: 0,
@@ -754,8 +754,11 @@
     function unlockAudio() {
       getAudioContext();
       refreshVoices();
-      document.removeEventListener('touchstart', unlockAudio);
-      document.removeEventListener('click', unlockAudio);
+      if ('speechSynthesis' in window) {
+        try {
+          if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+        } catch (e) {}
+      }
     }
     document.addEventListener('touchstart', unlockAudio, { passive: true });
     document.addEventListener('click', unlockAudio, { passive: true });
@@ -837,83 +840,141 @@
       return null;
     }
 
-    // Browser speech first; online TTS is a fallback for phones whose system has no usable voice.
+    function buildAudioSources(text, lang) {
+      const encodedText = encodeURIComponent(text);
+      const encodedLang = encodeURIComponent(lang);
+      return [
+        `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodedLang}&q=${encodedText}`,
+        `https://translate.googleapis.com/translate_tts?client=gtx&ie=UTF-8&tl=${encodedLang}&q=${encodedText}`
+      ];
+    }
+
     function playOnlineSpeech(text, lang, requestId, btnElement) {
       if (!state.soundEnabled || requestId !== speechRequestId) return;
-      try {
-        if (fallbackAudio) { fallbackAudio.pause(); fallbackAudio = null; }
-        const url = 'https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=' + encodeURIComponent(lang) + '&q=' + encodeURIComponent(text);
-        const audio = new Audio(url);
-        fallbackAudio = audio;
-        audio.onended = () => { if (requestId === speechRequestId) setSpeakingBtn(btnElement, false); };
-        audio.onerror = () => { if (requestId === speechRequestId) setSpeakingBtn(btnElement, false); };
-        const promise = audio.play();
-        if (promise && promise.catch) promise.catch(() => setSpeakingBtn(btnElement, false));
-      } catch (e) { setSpeakingBtn(btnElement, false); }
+      const sources = buildAudioSources(text, lang);
+      let sourceIdx = 0;
+
+      const tryNextSource = () => {
+        if (!state.soundEnabled || requestId !== speechRequestId) return;
+        if (sourceIdx >= sources.length) {
+          setSpeakingBtn(btnElement, false);
+          return;
+        }
+        const url = sources[sourceIdx++];
+        try {
+          if (fallbackAudio) {
+            try { fallbackAudio.pause(); } catch (e) {}
+            fallbackAudio = null;
+          }
+          const audio = new Audio();
+          audio.preload = 'auto';
+          audio.src = url;
+          fallbackAudio = audio;
+
+          let settled = false;
+          const moveNext = () => {
+            if (settled || requestId !== speechRequestId) return;
+            settled = true;
+            tryNextSource();
+          };
+
+          audio.onended = () => {
+            if (settled || requestId !== speechRequestId) return;
+            settled = true;
+            setSpeakingBtn(btnElement, false);
+          };
+          audio.onerror = moveNext;
+
+          const playPromise = audio.play();
+          if (playPromise && typeof playPromise.catch === 'function') {
+            playPromise.catch(moveNext);
+          }
+        } catch (e) {
+          tryNextSource();
+        }
+      };
+
+      tryNextSource();
     }
 
     function speakText(text, lang = 'ar', btnElement = null, cancelPrev = true) {
       if (!state.soundEnabled || !text) return;
-      getAudioContext();
+      unlockAudio();
       const requestId = ++speechRequestId;
       if (speakTimer) { clearTimeout(speakTimer); speakTimer = null; }
-      if (fallbackAudio) { try { fallbackAudio.pause(); } catch(e) {} fallbackAudio = null; }
+      if (fallbackAudio) { try { fallbackAudio.pause(); } catch (e) {} fallbackAudio = null; }
       if ('speechSynthesis' in window && cancelPrev) {
-        try { window.speechSynthesis.cancel(); } catch(e) {}
+        try { window.speechSynthesis.cancel(); } catch (e) {}
       }
       setSpeakingBtn(btnElement, true);
       if (cancelPrev) playSpeakCueSound();
 
       const isEnglish = lang.toLowerCase().startsWith('en');
-      const onlineFallback = () => playOnlineSpeech(text, isEnglish ? 'en' : 'ar', requestId, btnElement);
+      const targetLangCode = isEnglish ? 'en' : 'ar';
+      const onlineFallback = () => playOnlineSpeech(text, targetLangCode, requestId, btnElement);
 
       const startNativeSpeech = () => {
         if (requestId !== speechRequestId || !state.soundEnabled) return;
         try {
           if (!('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
-            onlineFallback(); return;
+            onlineFallback();
+            return;
           }
           const voice = isEnglish
             ? findVoiceByLang(['en-US', 'en-GB', 'en'])
             : findVoiceByLang(['ar-EG', 'ar-SA', 'ar']);
 
-          // Do not send Arabic text to the phone's default (often English) voice.
-          // If no Arabic voice is installed, use the online Arabic voice directly.
-          if (!isEnglish && !voice) { onlineFallback(); return; }
+          if (!isEnglish && !voice) {
+            onlineFallback();
+            return;
+          }
 
           const utter = new SpeechSynthesisUtterance(text);
-          utter.lang = voice ? voice.lang : 'en-US';
+          utter.lang = voice ? voice.lang : (isEnglish ? 'en-US' : 'ar-EG');
           if (voice) utter.voice = voice;
-          utter.rate = isEnglish ? 0.88 : 0.82;
+          utter.rate = isEnglish ? 0.88 : 0.84;
           utter.pitch = isEnglish ? 1.12 : 1.05;
           utter.volume = 1;
+
           let started = false;
           let finished = false;
+
           const fallback = () => {
             if (requestId !== speechRequestId || started || finished) return;
-            try { window.speechSynthesis.cancel(); } catch(e) {}
+            try { window.speechSynthesis.cancel(); } catch (e) {}
             onlineFallback();
           };
-          utter.onstart = () => { started = true; if (speakTimer) { clearTimeout(speakTimer); speakTimer = null; } };
-          utter.onend = () => { finished = true; if (requestId === speechRequestId) setSpeakingBtn(btnElement, false); };
-          utter.onerror = () => { if (requestId === speechRequestId) { finished = true; onlineFallback(); } };
-          speakTimer = setTimeout(fallback, 2600);
+
+          utter.onstart = () => {
+            started = true;
+            if (speakTimer) { clearTimeout(speakTimer); speakTimer = null; }
+          };
+          utter.onend = () => {
+            finished = true;
+            if (requestId === speechRequestId) setSpeakingBtn(btnElement, false);
+          };
+          utter.onerror = () => {
+            if (requestId === speechRequestId) {
+              finished = true;
+              onlineFallback();
+            }
+          };
+
+          speakTimer = setTimeout(fallback, 1800);
           window.speechSynthesis.speak(utter);
-        } catch (e) { onlineFallback(); }
+        } catch (e) {
+          onlineFallback();
+        }
       };
 
-      // Start the online Arabic audio immediately when the device has no Arabic voice.
-      // Calling audio.play() in the button's click stack avoids Android autoplay blocking.
       refreshVoices();
       const hasArabicVoice = cachedVoices.some(v => v.lang && v.lang.toLowerCase().startsWith('ar'));
-      if (!isEnglish && !hasArabicVoice) { onlineFallback(); return; }
+      if (!isEnglish && !hasArabicVoice) {
+        onlineFallback();
+        return;
+      }
 
-      // Give Android a moment to settle its speech queue for installed native voices.
-      setTimeout(() => {
-        if (requestId !== speechRequestId) return;
-        refreshVoices();
-        startNativeSpeech();
-      }, 120);
+      startNativeSpeech();
     }
 
     function speakArabic(text, btnElement = null) {
@@ -1147,7 +1208,7 @@
     }
 
     function startUnitSequence(unitIdx) {
-      getAudioContext();
+      unlockAudio();
       playPopSound();
       currentUnitIndex = unitIdx;
       currentGameIndex = 0;
